@@ -1,0 +1,133 @@
+# Watch already-approved community mod repositories for newer stable releases.
+#
+# Runs every 6 hours (or manually via workflow_dispatch) using conditional GitHub API requests
+# (ETag / If-None-Match) cached between runs. Only repositories with a prior `Mod Review` issue
+# closed as `completed` are polled (tinkerglass-org repos are excluded).
+#
+# When a newer stable release has no open or prior review issue for that version, the workflow
+# runs `tg mod review` (topic, release, archives, size, contents, Sigstore provenance), checks
+# AArch64 ELF DT_NEEDED / DT_TEXTREL, diffs SDK and declared surface against the previous approved
+# release, and opens a `Mod Review` issue with the pre-checks comment and `review:checks-passed`.
+#
+# Because issues created with GITHUB_TOKEN do not trigger `on: issues: [opened]`, the script sets
+# the org issue fields, checks comment, and label directly. It never runs `/ai-review`, never signs
+# attestations, and never approves or closes issues: human review and `/attest` stay mandatory.
+name: Mod watch
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Check only this approved owner/repo (optional)
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: Run pre-checks and render issues without opening them
+        required: false
+        type: boolean
+        default: false
+      force:
+        description: Ignore ETag and failed-check caches and settle window
+        required: false
+        type: boolean
+        default: false
+      max_issues:
+        description: Maximum Mod Review issues to open per run
+        required: false
+        type: string
+        default: "5"
+permissions: {}
+concurrency:
+  group: mod-watch
+  cancel-in-progress: false
+env:
+  # Keep pinned in sync with mod-review.yml and mod-attest.yml
+  TINKERGLASS_REF: 63d0d18d4b74dd62e8d30a77ecb0de7f078c8d91
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Restore ETag and surface cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/mod-watch-cache.json
+          key: mod-watch-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mod-watch-v1-
+
+      - name: Discover newer releases of approved mods
+        id: discover
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ONLY_REPO: ${{ inputs.repo }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+          MAX_ISSUES: ${{ inputs.max_issues }}
+          CACHE_PATH: ${{ runner.temp }}/mod-watch-cache.json
+          PLAN_PATH: ${{ runner.temp }}/mod-watch-plan.json
+        run: |
+          args=(discover "--repo-slug=$GITHUB_REPOSITORY" "--cache=$CACHE_PATH" "--out=$PLAN_PATH" "--max-issues=$MAX_ISSUES")
+          if [ -n "$ONLY_REPO" ]; then args+=("--only-repo=$ONLY_REPO"); fi
+          if [ "$DRY_RUN" = "true" ]; then args+=("--dry-run"); fi
+          if [ "$FORCE" = "true" ]; then args+=("--force" "--min-age-minutes=0"); fi
+          node .github/scripts/mod-watch.mjs "${args[@]}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.discover.outputs.has_candidates == 'true'
+        with:
+          repository: tinkerglass-org/tinkerglass
+          ref: ${{ env.TINKERGLASS_REF }}
+          path: platform
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        if: steps.discover.outputs.has_candidates == 'true'
+        with:
+          version: 12.23.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.discover.outputs.has_candidates == 'true'
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: platform/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+        if: steps.discover.outputs.has_candidates == 'true'
+        working-directory: platform
+
+      - name: Run pre-checks and open Mod Review issues
+        id: process
+        if: steps.discover.outputs.has_candidates == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+          MAX_ISSUES: ${{ inputs.max_issues }}
+          CACHE_PATH: ${{ runner.temp }}/mod-watch-cache.json
+          PLAN_PATH: ${{ runner.temp }}/mod-watch-plan.json
+        run: |
+          args=(process "--repo-slug=$GITHUB_REPOSITORY" "--plan=$PLAN_PATH" "--platform=platform" "--cache=$CACHE_PATH" "--max-issues=$MAX_ISSUES")
+          if [ "$DRY_RUN" = "true" ]; then args+=("--dry-run"); fi
+          if [ "$FORCE" = "true" ]; then args+=("--force" "--min-age-minutes=0"); fi
+          node .github/scripts/mod-watch.mjs "${args[@]}"
+
+      - name: Save ETag and surface cache
+        if: success() && (steps.discover.outputs.cache_dirty == 'true' || steps.process.outputs.cache_dirty == 'true') && inputs.dry_run != true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/mod-watch-cache.json
+          key: mod-watch-v1-${{ github.run_id }}-${{ github.run_attempt }}

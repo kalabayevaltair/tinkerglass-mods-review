@@ -48,6 +48,7 @@ organization's owners.
 | [mod-review-fields.yml](.github/workflows/mod-review-fields.yml) | issue opened or edited | sets the Mod Owner, Mod Repo and Mod Version issue fields from the release link |
 | [mod-review.yml](.github/workflows/mod-review.yml) | issue opened or edited; `/recheck`, `/ai-review`; manual | pre-checks with `tg mod review`, the AI review, the comments and `review:*` labels |
 | [mod-attest.yml](.github/workflows/mod-attest.yml) | `/attest` | signs the vouch statements and records the result |
+| [mod-watch.yml](.github/workflows/mod-watch.yml) | schedule (every 6h); manual | polls already-approved repos for newer stable releases and opens pre-checked `Mod Review` issues |
 
 **mod-review.yml** has three jobs. `authorize` decides whether the commenter may run the command.
 `checks` runs `tg mod review` and posts the checks comment: topic, release, archives, size,
@@ -65,6 +66,14 @@ unseen. It signs as the workflow through Sigstore (`id-token: write`); the certi
 repository, `mod-attest.yml` and `main`. tinkerglass trusts those bundles because this repository
 is in `trusted_maintainers`, so keep `main` protected. The result is the attestation comment with the
 Rekor log index, the `review:attested` label, and the closed issue.
+
+**mod-watch.yml** polls only external repositories that already have a `Mod Review` issue closed as
+`completed`, using ETag/`If-None-Match` caching so unchanged repos return `304 Not Modified`. When
+a newer stable release has no open or prior review issue for that tag, it runs `tg mod review`,
+verifies AArch64 ELF `DT_NEEDED`/`DT_TEXTREL`, compares SDK and declared surface metadata with the
+previous approved release, and opens a `Mod Review` issue with the `<!-- mod-review:checks -->`
+comment, issue fields, and `review:checks-passed` label. It never runs `/ai-review`, never approves,
+and never attests releases — a maintainer still reviews the diff and comments `/attest`.
 
 | Label | Set by | Meaning |
 |---|---|---|
