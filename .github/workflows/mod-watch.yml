@@ -1,8 +1,10 @@
-# Watch already-approved community mod repositories for newer stable releases.
+# Handle new stable release notifications for already-approved community mod repositories.
 #
-# Runs every 6 hours (or manually via workflow_dispatch) using conditional GitHub API requests
-# (ETag / If-None-Match) cached between runs. Only repositories with a prior `Mod Review` issue
-# closed as `completed` are polled (tinkerglass-org repos are excluded).
+# Triggered by `repository_dispatch` (`event_type: "mod-release"`, e.g. from `tg mod proxy`) with
+# `client_payload.repo` (`owner/repo`) and optional `client_payload.tag`, or manually via
+# `workflow_dispatch`. Uses conditional GitHub API requests (ETag / If-None-Match) cached between
+# runs. External payload inputs are strictly validated and only repositories with a prior
+# `Mod Review` issue closed as `completed` are processed (tinkerglass-org repos are excluded).
 #
 # When a newer stable release has no open issue >= that tag and no prior review issue for that version,
 # the workflow runs `tg mod review` (topic, release, archives, size, contents, Sigstore provenance),
@@ -18,12 +20,17 @@
 # review and `/attest` stay mandatory.
 name: Mod watch
 on:
-  schedule:
-    - cron: "17 */6 * * *"
+  repository_dispatch:
+    types: [mod-release]
   workflow_dispatch:
     inputs:
       repo:
         description: Check only this approved owner/repo (optional)
+        required: false
+        type: string
+        default: ""
+      tag:
+        description: Specific stable release tag to check (optional; requires repo)
         required: false
         type: string
         default: ""
@@ -33,7 +40,7 @@ on:
         type: boolean
         default: false
       force:
-        description: Ignore ETag and failed-check caches and settle window
+        description: Ignore ETag and failed-check caches
         required: false
         type: boolean
         default: false
@@ -44,7 +51,7 @@ on:
         default: "5"
 permissions: {}
 concurrency:
-  group: mod-watch
+  group: mod-watch-${{ github.event_name == 'repository_dispatch' && (github.event.client_payload.repo || 'invalid') || (inputs.repo || 'all') }}
   cancel-in-progress: false
 env:
   # Keep pinned in sync with mod-review.yml and mod-attest.yml
@@ -76,17 +83,21 @@ jobs:
         id: discover
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          ONLY_REPO: ${{ inputs.repo }}
+          EVENT_NAME: ${{ github.event_name }}
+          ONLY_REPO: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.repo || inputs.repo }}
+          ONLY_TAG: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.tag || inputs.tag }}
           DRY_RUN: ${{ inputs.dry_run }}
           FORCE: ${{ inputs.force }}
           MAX_ISSUES: ${{ inputs.max_issues }}
           CACHE_PATH: ${{ runner.temp }}/mod-watch-cache.json
           PLAN_PATH: ${{ runner.temp }}/mod-watch-plan.json
         run: |
-          args=(discover "--repo-slug=$GITHUB_REPOSITORY" "--cache=$CACHE_PATH" "--out=$PLAN_PATH" "--max-issues=$MAX_ISSUES")
+          args=(discover "--repo-slug=$GITHUB_REPOSITORY" "--cache=$CACHE_PATH" "--out=$PLAN_PATH" "--max-issues=$MAX_ISSUES" "--min-age-minutes=0")
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then args+=("--require-repo" "--skip-unapproved"); fi
           if [ -n "$ONLY_REPO" ]; then args+=("--only-repo=$ONLY_REPO"); fi
+          if [ -n "$ONLY_TAG" ]; then args+=("--only-tag=$ONLY_TAG"); fi
           if [ "$DRY_RUN" = "true" ]; then args+=("--dry-run"); fi
-          if [ "$FORCE" = "true" ]; then args+=("--force" "--min-age-minutes=0"); fi
+          if [ "$FORCE" = "true" ]; then args+=("--force"); fi
           node .github/scripts/mod-watch.mjs "${args[@]}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -124,13 +135,13 @@ jobs:
           CACHE_PATH: ${{ runner.temp }}/mod-watch-cache.json
           PLAN_PATH: ${{ runner.temp }}/mod-watch-plan.json
         run: |
-          args=(process "--repo-slug=$GITHUB_REPOSITORY" "--plan=$PLAN_PATH" "--platform=platform" "--cache=$CACHE_PATH" "--max-issues=$MAX_ISSUES")
+          args=(process "--repo-slug=$GITHUB_REPOSITORY" "--plan=$PLAN_PATH" "--platform=platform" "--cache=$CACHE_PATH" "--max-issues=$MAX_ISSUES" "--min-age-minutes=0")
           if [ "$DRY_RUN" = "true" ]; then args+=("--dry-run"); fi
-          if [ "$FORCE" = "true" ]; then args+=("--force" "--min-age-minutes=0"); fi
+          if [ "$FORCE" = "true" ]; then args+=("--force"); fi
           node .github/scripts/mod-watch.mjs "${args[@]}"
 
       - name: Save ETag and surface cache
-        if: success() && (steps.discover.outputs.cache_dirty == 'true' || steps.process.outputs.cache_dirty == 'true') && inputs.dry_run != true
+        if: success() && (steps.discover.outputs.cache_saved == 'true' || steps.process.outputs.cache_saved == 'true')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/mod-watch-cache.json

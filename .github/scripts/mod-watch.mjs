@@ -1110,6 +1110,48 @@ function slimIssueRecord(issue, ref, fieldValues) {
   };
 }
 
+/**
+ * Validate external repository_dispatch / workflow_dispatch target inputs.
+ * Never trusts caller strings: rejects path traversal, URLs, malformed slugs,
+ * excluded org repos, and non-stable tags before any upstream release request.
+ */
+export function validateDispatchTarget({ repo = "", tag = "", requireRepo = false } = {}) {
+  if (typeof repo !== "string") return { ok: false, fatal: true, reason: "invalid-repo" };
+  if (typeof tag !== "string") return { ok: false, fatal: true, reason: "invalid-tag" };
+  const rawRepo = repo.trim();
+  const rawTag = tag.trim();
+
+  if (!rawRepo) {
+    if (requireRepo) return { ok: false, fatal: true, reason: "missing-repo" };
+    if (rawTag) return { ok: false, fatal: true, reason: "tag-without-repo" };
+    return { ok: true, owner: null, repoName: null, key: null, tag: null };
+  }
+
+  if (rawRepo.length > 128) return { ok: false, fatal: true, reason: "invalid-repo" };
+  const repoMatch = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/.exec(rawRepo);
+  if (!repoMatch) return { ok: false, fatal: true, reason: "invalid-repo" };
+  const owner = repoMatch[1];
+  const repoName = repoMatch[2];
+  if (owner === "." || owner === ".." || repoName === "." || repoName === ".." || owner.includes("..") || repoName.includes("..")) {
+    return { ok: false, fatal: true, reason: "invalid-repo" };
+  }
+  const key = `${owner.toLowerCase()}/${repoName.toLowerCase()}`;
+  if (owner.toLowerCase() === EXCLUDED_OWNER) {
+    return { ok: false, fatal: false, reason: "excluded-org-repo", key, tag: rawTag || null };
+  }
+
+  if (rawTag) {
+    if (rawTag.length > 64 || !TAG_SEG_RE.test(rawTag)) {
+      return { ok: false, fatal: true, reason: "invalid-tag", key };
+    }
+    if (!isStableTag(rawTag)) {
+      return { ok: false, fatal: false, reason: "non-stable-tag", key, tag: rawTag };
+    }
+  }
+
+  return { ok: true, owner, repoName, key, tag: rawTag || null };
+}
+
 export async function discoverUpdates({
   client,
   repoSlug,
@@ -1117,8 +1159,38 @@ export async function discoverUpdates({
   nowMs = Date.now(),
   minAgeMs = DEFAULT_MIN_AGE_MS,
   onlyRepo = "",
+  onlyTag = "",
+  requireRepo = false,
+  skipUnapproved = false,
   force = false,
 }) {
+  const target = validateDispatchTarget({ repo: onlyRepo, tag: onlyTag, requireRepo });
+  if (!target.ok) {
+    if (target.fatal || !skipUnapproved) {
+      throw new Error(`Invalid dispatch target (${target.reason}): ${String(onlyRepo)} ${String(onlyTag)}`.trim());
+    }
+    console.warn(`::notice::Skipping dispatch target ${target.key ?? onlyRepo}: ${target.reason} (0 GitHub API calls).`);
+    return {
+      repoSlug,
+      issuesFrom304: false,
+      approvedCount: 0,
+      polledCount: 0,
+      candidates: [],
+      decisions: [
+        {
+          repo: target.key || onlyRepo,
+          approvedTag: null,
+          action: "skip",
+          reason: target.reason,
+          tag: target.tag || null,
+          issueNumber: null,
+        },
+      ],
+      cacheDirty: false,
+      stats: { ...client.stats },
+    };
+  }
+
   let cacheDirty = false;
   const issuesPath = `/repos/${repoSlug}/issues?state=all&sort=updated&direction=desc&per_page=100`;
   const ageOfIssues = nowMs - (cache.issues.fetchedAt || 0);
@@ -1192,9 +1264,31 @@ export async function discoverUpdates({
 
   const index = buildModIndex(issueRecords);
   const targets = [...index.approvedRepos.values()].sort((a, b) => a.key.localeCompare(b.key));
-  const filterKey = onlyRepo ? onlyRepo.trim().toLowerCase() : "";
+  const filterKey = target.key ?? "";
   if (filterKey && !index.approvedRepos.has(filterKey)) {
-    throw new Error(`Repository "${onlyRepo}" is not in the approved Mod Review index (refusing to poll untrusted repo).`);
+    if (!skipUnapproved) {
+      throw new Error(`Repository "${onlyRepo}" is not in the approved Mod Review index (refusing to poll untrusted repo).`);
+    }
+    console.warn(`::notice::Refusing unapproved repository ${filterKey}: not in approved Mod Review index (0 upstream release calls).`);
+    return {
+      repoSlug,
+      issuesFrom304,
+      approvedCount: targets.length,
+      polledCount: 0,
+      candidates: [],
+      decisions: [
+        {
+          repo: filterKey,
+          approvedTag: null,
+          action: "skip",
+          reason: "unapproved-repo",
+          tag: target.tag,
+          issueNumber: null,
+        },
+      ],
+      cacheDirty,
+      stats: { ...client.stats },
+    };
   }
   const selectedTargets = filterKey ? targets.filter((t) => t.key === filterKey) : targets;
 
@@ -1217,14 +1311,59 @@ export async function discoverUpdates({
       newEtag = relRes.headers?.get?.("etag") ?? null;
       releasesChanged = true;
     } else {
-      decisions.push({ repo: repoRecord.key, action: "error", reason: `HTTP ${relRes.status}` });
+      decisions.push({ repo: repoRecord.key, approvedTag: repoRecord.latestApproved.tag, action: "error", reason: `HTTP ${relRes.status}` });
       continue;
+    }
+
+    let evalReleases = releases;
+    let usedSingleTagFallback = false;
+    if (target.tag) {
+      const matched = releases.find((r) => r.tag_name === target.tag);
+      if (matched) {
+        evalReleases = [matched];
+      } else {
+        const tagRes = await client.request(
+          "GET",
+          `/repos/${repoRecord.owner}/${repoRecord.repo}/releases/tags/${encodeURIComponent(target.tag)}`,
+        );
+        if (tagRes.status === 404) {
+          decisions.push({
+            repo: repoRecord.key,
+            approvedTag: repoRecord.latestApproved.tag,
+            action: "skip",
+            reason: "release-not-found",
+            tag: target.tag,
+            issueNumber: null,
+          });
+          if (releasesChanged) {
+            cache.repos[repoRecord.key] = {
+              releasesEtag: newEtag,
+              releases,
+              checkedAt: new Date(nowMs).toISOString(),
+            };
+            cacheDirty = true;
+          }
+          continue;
+        }
+        if (tagRes.status !== 200 || !isObject(tagRes.data)) {
+          decisions.push({
+            repo: repoRecord.key,
+            approvedTag: repoRecord.latestApproved.tag,
+            action: "error",
+            reason: `HTTP ${tagRes.status}`,
+            tag: target.tag,
+          });
+          continue;
+        }
+        evalReleases = [slimRelease(tagRes.data)];
+        usedSingleTagFallback = true;
+      }
     }
 
     const failedEntry = cache.failedChecks[repoRecord.key];
     const decision = evaluateCandidate({
       repoRecord,
-      releases,
+      releases: evalReleases,
       nowMs,
       minAgeMs,
       failedFingerprint: failedEntry?.fingerprint ?? null,
@@ -1236,6 +1375,12 @@ export async function discoverUpdates({
         releasesEtag: newEtag,
         releases,
         checkedAt: new Date(nowMs).toISOString(),
+      };
+      cacheDirty = true;
+    } else if (usedSingleTagFallback && relRes.status === 304 && cachedRepo.releasesEtag) {
+      cache.repos[repoRecord.key] = {
+        ...cachedRepo,
+        releasesEtag: null,
       };
       cacheDirty = true;
     }
@@ -2014,20 +2159,36 @@ async function main() {
     const cache = loadCache(cachePath);
     const client = createGitHubClient({ token, dryRun: false });
     const onlyRepo = opts["only-repo"] ?? process.env.ONLY_REPO ?? "";
-    const result = await discoverUpdates({ client, repoSlug, cache, minAgeMs, onlyRepo, force });
+    const onlyTag = opts["only-tag"] ?? process.env.ONLY_TAG ?? "";
+    const requireRepo = parseBool(opts["require-repo"]);
+    const skipUnapproved = parseBool(opts["skip-unapproved"]);
+    const result = await discoverUpdates({
+      client,
+      repoSlug,
+      cache,
+      minAgeMs,
+      onlyRepo,
+      onlyTag,
+      requireRepo,
+      skipUnapproved,
+      force,
+    });
 
     if (opts.out) {
       mkdirSync(dirname(resolve(opts.out)), { recursive: true });
       writeFileSync(opts.out, JSON.stringify(result, null, 2) + "\n", "utf8");
     }
+    let cacheSaved = false;
     if (cachePath && result.cacheDirty && (!dryRun || writeCache)) {
       saveCache(cachePath, cache);
+      cacheSaved = true;
     }
 
     appendGithubOutput(ghOutput, {
       has_candidates: result.candidates.length > 0 ? "true" : "false",
       candidate_count: result.candidates.length,
       cache_dirty: result.cacheDirty ? "true" : "false",
+      cache_saved: cacheSaved ? "true" : "false",
     });
 
     const summaryLines = [
@@ -2041,7 +2202,7 @@ async function main() {
       "| Repository | Approved | Candidate | Action | Reason |",
       "|---|---|---|---|---|",
       ...result.decisions.map((d) =>
-        `| ${d.repo} | \`${d.approvedTag}\` | ${d.tag ? `\`${d.tag}\`` : "—"} | ${d.action} | ${d.reason ?? (d.issueNumber ? `#${d.issueNumber}` : "—")} |`,
+        `| ${d.repo} | ${d.approvedTag ? `\`${d.approvedTag}\`` : "—"} | ${d.tag ? `\`${d.tag}\`` : "—"} | ${d.action} | ${d.reason ?? (d.issueNumber ? `#${d.issueNumber}` : "—")} |`,
       ),
       "",
     ];
@@ -2054,6 +2215,7 @@ async function main() {
       decisions: result.decisions,
       stats: result.stats,
       cacheDirty: result.cacheDirty,
+      cacheSaved,
     }, null, 2));
     return;
   }
@@ -2078,13 +2240,16 @@ async function main() {
       maxIssues,
     });
 
+    let cacheSaved = false;
     if (cachePath && result.cacheDirty && (!dryRun || writeCache)) {
       saveCache(cachePath, cache);
+      cacheSaved = true;
     }
 
     appendGithubOutput(ghOutput, {
       created_count: result.createdCount,
       cache_dirty: result.cacheDirty ? "true" : "false",
+      cache_saved: cacheSaved ? "true" : "false",
     });
 
     const summaryLines = [

@@ -41,6 +41,7 @@ import {
   sanitizeInline,
   selectSupersededOpenIssues,
   tickAuthorChecklist,
+  validateDispatchTarget,
 } from "../.github/scripts/mod-watch.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -975,9 +976,249 @@ test("parseReadyCommand, checklist helpers, authorizeReadyActor, and handleReady
   }
 });
 
+test("validateDispatchTarget and repository_dispatch discoverUpdates reject invalid or unapproved targets", async () => {
+  assert.deepEqual(validateDispatchTarget({ repo: "Alice/tinkerglass-mod-snow" }), {
+    ok: true,
+    owner: "Alice",
+    repoName: "tinkerglass-mod-snow",
+    key: "alice/tinkerglass-mod-snow",
+    tag: null,
+  });
+  assert.deepEqual(validateDispatchTarget({ repo: "Alice/tinkerglass-mod-snow", tag: "v2.0.1", requireRepo: true }), {
+    ok: true,
+    owner: "Alice",
+    repoName: "tinkerglass-mod-snow",
+    key: "alice/tinkerglass-mod-snow",
+    tag: "v2.0.1",
+  });
+  assert.equal(validateDispatchTarget({ repo: "Alice/mod", tag: "2.0.1" }).ok, true);
+  assert.deepEqual(validateDispatchTarget({ repo: "", requireRepo: true }), { ok: false, fatal: true, reason: "missing-repo" });
+  assert.deepEqual(validateDispatchTarget({ repo: "", tag: "v1.0.0" }), { ok: false, fatal: true, reason: "tag-without-repo" });
+  assert.equal(validateDispatchTarget({ repo: "../etc/passwd" }).reason, "invalid-repo");
+  assert.equal(validateDispatchTarget({ repo: "a/b/c" }).reason, "invalid-repo");
+  assert.equal(validateDispatchTarget({ repo: "https://github.com/a/b" }).reason, "invalid-repo");
+  assert.equal(validateDispatchTarget({ repo: "a/b c" }).reason, "invalid-repo");
+  assert.equal(validateDispatchTarget({ repo: `owner/${"x".repeat(130)}` }).reason, "invalid-repo");
+  assert.equal(validateDispatchTarget({ repo: "alice/mod", tag: "v1.0.0;rm" }).reason, "invalid-tag");
+  assert.deepEqual(validateDispatchTarget({ repo: "tinkerglass-org/tinkerglass-mod-sounds", tag: "v1.3.1" }), {
+    ok: false,
+    fatal: false,
+    reason: "excluded-org-repo",
+    key: "tinkerglass-org/tinkerglass-mod-sounds",
+    tag: "v1.3.1",
+  });
+  assert.deepEqual(validateDispatchTarget({ repo: "alice/mod", tag: "v1.2.3-rc.1" }), {
+    ok: false,
+    fatal: false,
+    reason: "non-stable-tag",
+    key: "alice/mod",
+    tag: "v1.2.3-rc.1",
+  });
+
+  const requestedUrls = [];
+  const fetchImpl = async (url, init) => {
+    requestedUrls.push(url);
+    if (url.includes("/issues?")) {
+      return makeResponse(
+        200,
+        [
+          {
+            number: 16,
+            state: "closed",
+            state_reason: "completed",
+            updated_at: "2026-12-20T00:00:00Z",
+            type: { name: "Mod Review" },
+            body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.0\n",
+          },
+          {
+            number: 34,
+            state: "open",
+            state_reason: null,
+            updated_at: "2026-12-21T00:00:00Z",
+            type: { name: "Mod Review" },
+            body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.1\n",
+          },
+        ],
+        { etag: '"issues-disp-1"', "x-ratelimit-remaining": "4999" },
+      );
+    }
+    if (url.includes("/alice/tinkerglass-mod-snow/releases?per_page=10")) {
+      if (init.headers["If-None-Match"] === '"rel-disp-1"') {
+        return makeResponse(304, null, { "x-ratelimit-remaining": "4998" });
+      }
+      return makeResponse(
+        200,
+        [
+          {
+            id: 201,
+            tag_name: "v2.0.1",
+            draft: false,
+            prerelease: false,
+            published_at: "2026-12-22T00:00:00Z",
+            assets: [{ id: 1, name: "tinkerglass-mod.zip", size: 123, digest: "sha256:abc" }],
+          },
+        ],
+        { etag: '"rel-disp-1"', "x-ratelimit-remaining": "4998" },
+      );
+    }
+    if (url.includes("/alice/tinkerglass-mod-snow/releases/tags/v2.0.2")) {
+      return makeResponse(200, {
+        id: 202,
+        tag_name: "v2.0.2",
+        draft: false,
+        prerelease: false,
+        published_at: "2026-12-23T12:00:00Z",
+        assets: [{ id: 2, name: "tinkerglass-mod.zip", size: 456, digest: "sha256:def" }],
+      });
+    }
+    if (url.includes("/alice/tinkerglass-mod-snow/releases/tags/v2.0.0")) {
+      return makeResponse(200, {
+        id: 200,
+        tag_name: "v2.0.0",
+        draft: false,
+        prerelease: false,
+        published_at: "2026-12-20T00:00:00Z",
+        assets: [{ id: 1, name: "tinkerglass-mod.zip", size: 100, digest: "sha256:old" }],
+      });
+    }
+    if (url.includes("/alice/tinkerglass-mod-snow/releases/tags/v9.9.9")) {
+      return makeResponse(404, { message: "Not Found" });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const nowMs = Date.parse("2026-12-23T12:00:00Z");
+
+  // Excluded org repo skips with 0 GitHub API calls
+  {
+    requestedUrls.length = 0;
+    const client = createGitHubClient({ fetchImpl, token: "tok" });
+    const res = await discoverUpdates({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      cache: createEmptyCache(),
+      nowMs,
+      onlyRepo: "tinkerglass-org/tinkerglass-mod-sounds",
+      onlyTag: "v1.3.1",
+      requireRepo: true,
+      skipUnapproved: true,
+    });
+    assert.equal(requestedUrls.length, 0);
+    assert.equal(res.candidates.length, 0);
+    assert.equal(res.decisions[0].reason, "excluded-org-repo");
+  }
+
+  // Malformed or missing repo always throws even with skipUnapproved: true
+  {
+    const client = createGitHubClient({ fetchImpl, token: "tok" });
+    await assert.rejects(
+      () => discoverUpdates({
+        client,
+        repoSlug: "tinkerglass-org/tinkerglass-mods",
+        cache: createEmptyCache(),
+        nowMs,
+        onlyRepo: "",
+        requireRepo: true,
+        skipUnapproved: true,
+      }),
+      /missing-repo/,
+    );
+    await assert.rejects(
+      () => discoverUpdates({
+        client,
+        repoSlug: "tinkerglass-org/tinkerglass-mods",
+        cache: createEmptyCache(),
+        nowMs,
+        onlyRepo: "bad/repo/extra",
+        requireRepo: true,
+        skipUnapproved: true,
+      }),
+      /invalid-repo/,
+    );
+  }
+
+  // Unapproved external repo makes ZERO requests to that repo's /releases
+  {
+    requestedUrls.length = 0;
+    const client = createGitHubClient({ fetchImpl, token: "tok" });
+    const res = await discoverUpdates({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      cache: createEmptyCache(),
+      nowMs,
+      onlyRepo: "mallory/unapproved-mod",
+      onlyTag: "v1.0.0",
+      requireRepo: true,
+      skipUnapproved: true,
+    });
+    assert.equal(requestedUrls.some((u) => u.includes("mallory/unapproved-mod")), false);
+    assert.equal(res.candidates.length, 0);
+    assert.equal(res.decisions[0].reason, "unapproved-repo");
+  }
+
+  // Approved repo with explicit onlyTag: fallback to /releases/tags/:tag preserves cached /releases,
+  // computes supersededIssues, handles 404 release-not-found, and skips downgrade tag
+  {
+    const cache = createEmptyCache();
+    const client = createGitHubClient({ fetchImpl, token: "tok" });
+    const found = await discoverUpdates({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      cache,
+      nowMs,
+      minAgeMs: 0,
+      onlyRepo: "alice/tinkerglass-mod-snow",
+      onlyTag: "v2.0.2",
+      requireRepo: true,
+      skipUnapproved: true,
+    });
+    assert.equal(found.candidates.length, 1);
+    assert.equal(found.candidates[0].tag, "v2.0.2");
+    assert.deepEqual(found.candidates[0].supersededIssues.map((s) => s.issueNumber), [34]);
+    // Cache keeps the full /releases?per_page=10 response (v2.0.1), never overwritten by single-tag v2.0.2
+    assert.deepEqual(cache.repos["alice/tinkerglass-mod-snow"].releases.map((r) => r.tag_name), ["v2.0.1"]);
+
+    const missing = await discoverUpdates({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      cache,
+      nowMs,
+      minAgeMs: 0,
+      onlyRepo: "alice/tinkerglass-mod-snow",
+      onlyTag: "v9.9.9",
+      requireRepo: true,
+      skipUnapproved: true,
+    });
+    assert.equal(missing.candidates.length, 0);
+    assert.equal(missing.decisions[0].reason, "release-not-found");
+
+    const downgrade = await discoverUpdates({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      cache,
+      nowMs,
+      minAgeMs: 0,
+      onlyRepo: "alice/tinkerglass-mod-snow",
+      onlyTag: "v2.0.0",
+      requireRepo: true,
+      skipUnapproved: true,
+    });
+    assert.equal(downgrade.candidates.length, 0);
+    assert.equal(downgrade.decisions[0].reason, "up-to-date");
+  }
+});
+
 test("mod-watch.yml and mod-ready.yml follow upstream pinning, permissions, and safety invariants", () => {
   const review = readFileSync(join(ROOT, ".github/workflows/mod-review.yml"), "utf8");
   const reviewRef = /^  TINKERGLASS_REF:\s*([0-9a-f]{40})$/m.exec(review)?.[1];
+  const watch = readFileSync(join(ROOT, ".github/workflows/mod-watch.yml"), "utf8");
+  assert.equal(/^\s*schedule:/m.test(watch), false, "mod-watch.yml must not use cron schedule");
+  assert.equal(/^\s*-\s*cron:/m.test(watch), false, "mod-watch.yml must not define cron entries");
+  assert.match(watch, /^\s*repository_dispatch:/m);
+  assert.match(watch, /types:\s*\[mod-release\]/);
+  assert.match(watch, /^\s*workflow_dispatch:/m);
+  assert.match(watch, /--require-repo/);
+  assert.match(watch, /--skip-unapproved/);
 
   for (const [name, minActions, requireRef] of [
     ["mod-watch.yml", 6, true],

@@ -49,7 +49,7 @@ organization's owners.
 | [mod-review-fields.yml](.github/workflows/mod-review-fields.yml) | issue opened or edited | sets the Mod Owner, Mod Repo and Mod Version issue fields from the release link |
 | [mod-review.yml](.github/workflows/mod-review.yml) | issue opened or edited; `/recheck`, `/ai-review`; manual | pre-checks with `tg mod review`, the AI review, the comments and `review:*` labels |
 | [mod-attest.yml](.github/workflows/mod-attest.yml) | `/attest` | signs the vouch statements and records the result |
-| [mod-watch.yml](.github/workflows/mod-watch.yml) | schedule (every 6h); manual | polls already-approved repos for newer stable releases, opens `review:waiting-author` `Mod Review` issues, and supersedes older open ones |
+| [mod-watch.yml](.github/workflows/mod-watch.yml) | `repository_dispatch` (`mod-release`); manual | validates approved external repo notifications (e.g. from `tg mod proxy`), opens `review:waiting-author` `Mod Review` issues, and supersedes older open ones |
 | [mod-ready.yml](.github/workflows/mod-ready.yml) | `/ready` comment; checklist edit | verifies repo owner or maintainer and transitions `review:waiting-author` → `review:ready` |
 
 **mod-review.yml** has three jobs. `authorize` decides whether the commenter may run the command.
@@ -69,11 +69,27 @@ repository, `mod-attest.yml` and `main`. tinkerglass trusts those bundles becaus
 is in `trusted_maintainers`, so keep `main` protected. The result is the attestation comment with the
 Rekor log index, the `review:attested` label, and the closed issue.
 
-**mod-watch.yml** polls only external repositories that already have a `Mod Review` issue closed as
-`completed`, using ETag/`If-None-Match` caching so unchanged repos return `304 Not Modified`. When
-a newer stable release has no open issue at or above that tag and no prior review issue for that tag,
-it runs `tg mod review`, verifies AArch64 ELF `DT_NEEDED`/`DT_TEXTREL`, compares SDK and declared
-surface metadata with the previous approved release, and opens a `Mod Review` issue with the
+**mod-watch.yml** is triggered by `repository_dispatch` (`event_type: "mod-release"`) — for example
+from `tg mod proxy` — or manually via `workflow_dispatch`. Expected dispatch payload:
+
+```json
+{
+  "event_type": "mod-release",
+  "client_payload": {
+    "repo": "owner/tinkerglass-mod-example",
+    "tag": "v1.2.3"
+  }
+}
+```
+
+`client_payload.repo` is required for `repository_dispatch`; `client_payload.tag` is optional
+(when omitted, the newest stable release is checked). The script strictly validates `repo`/`tag`
+and processes **only** external repositories that already have a `Mod Review` issue closed as
+`completed` (unapproved or `tinkerglass-org` repos are skipped with zero upstream release requests).
+ETag/`If-None-Match` caching keeps repeat lookups cheap (`304 Not Modified`). When a newer stable
+release has no open issue at or above that tag and no prior review issue for that tag, it runs
+`tg mod review`, verifies AArch64 ELF `DT_NEEDED`/`DT_TEXTREL`, compares SDK and declared surface
+metadata with the previous approved release, and opens a `Mod Review` issue with the
 `<!-- mod-review:checks -->` comment, issue fields, a hardware-test checklist, and the
 `review:waiting-author` label. Only after the new issue is created, any strictly older open
 `Mod Review` issues for the same repository are commented (`Superseded by #<new> (v<ver>).`) and
