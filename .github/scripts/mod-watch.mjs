@@ -25,8 +25,19 @@ export const DEFAULT_MIN_AGE_MS = 10 * 60 * 1000;
 export const ISSUES_REFRESH_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_ISSUES = 5;
 
+export const LABEL_WAITING_AUTHOR = "review:waiting-author";
+export const LABEL_READY = "review:ready";
+export const LABEL_CHECKS_PASSED = "review:checks-passed";
+export const LABEL_CHECKS_FAILED = "review:checks-failed";
+export const AUTHOR_CHECKLIST_MARKER = "<!-- mod-watch:author-checklist -->";
+export const AUTHOR_CHECKLIST_TEXT = "Tested on real goggles hardware and ready for maintainer review";
+
+const READY_COMMENT_MARKER = "<!-- mod-watch:ready -->";
+const CHECKS_COMMENT_MARKER = "<!-- mod-review:checks -->";
 const GITHUB_API = "https://api.github.com";
 const EXCLUDED_OWNER = "tinkerglass-org";
+const GITHUB_USERNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const READY_CMD_RE = /^\/ready(?:[ \t]+(.*))?$/;
 const STABLE_TAG_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 const RELEASE_URL_RE =
@@ -244,7 +255,7 @@ export function buildModIndex(issues) {
     if (parsedTag) rec.seenTags.add(parsedTag.normalized);
 
     if (state === "open") {
-      rec.openIssues.push({ issueNumber, tag: ref.tag, typeName });
+      rec.openIssues.push({ issueNumber, tag: ref.tag, typeName, key: ref.key, state });
     }
 
     if (
@@ -267,6 +278,22 @@ export function buildModIndex(issues) {
     approvedRepos.set(key, rec);
   }
   return { byRepo, approvedRepos };
+}
+
+/** Open Mod Review issues for the same repo with a valid stable tag strictly older than candidateTag. */
+export function selectSupersededOpenIssues(repoRecord, candidateTag) {
+  if (!isStableTag(candidateTag)) return [];
+  const targetKey = String(repoRecord?.key ?? "").toLowerCase();
+  if (!targetKey) return [];
+  return (repoRecord?.openIssues ?? [])
+    .filter((item) => {
+      if (!isObject(item)) return false;
+      if (item.state !== undefined && item.state !== "open") return false;
+      if (item.typeName !== "Mod Review") return false;
+      if (item.key !== undefined && String(item.key).toLowerCase() !== targetKey) return false;
+      return isStableTag(item.tag) && compareStableTags(item.tag, candidateTag) < 0;
+    })
+    .sort((a, b) => a.issueNumber - b.issueNumber);
 }
 
 /** Deterministic fingerprint of a release and its mod archive assets. */
@@ -302,16 +329,21 @@ export function evaluateCandidate({
   if (compareStableTags(latest.tag_name, repoRecord.latestApproved.tag) <= 0) {
     return { action: "skip", reason: "up-to-date", tag: latest.tag_name, persistEtag: true };
   }
-  if (repoRecord.openIssues.length > 0) {
-    return {
-      action: "skip",
-      reason: "open-issue-exists",
-      tag: latest.tag_name,
-      issueNumber: repoRecord.openIssues[0].issueNumber,
-      persistEtag: true,
-    };
-  }
   if (repoRecord.seenTags.has(parsed.normalized) || repoRecord.seenTags.has(latest.tag_name)) {
+    const matchingOpen = (repoRecord.openIssues ?? []).find((item) => {
+      if (item.tag === latest.tag_name) return true;
+      const p = parseStableTag(item.tag);
+      return p !== null && p.normalized === parsed.normalized;
+    });
+    if (matchingOpen) {
+      return {
+        action: "skip",
+        reason: "open-issue-exists",
+        tag: latest.tag_name,
+        issueNumber: matchingOpen.issueNumber,
+        persistEtag: true,
+      };
+    }
     return {
       action: "skip",
       reason: "tag-already-reviewed",
@@ -319,6 +351,20 @@ export function evaluateCandidate({
       persistEtag: true,
     };
   }
+  const blockingOpen = (repoRecord.openIssues ?? []).find(
+    (item) => isStableTag(item.tag) && compareStableTags(item.tag, latest.tag_name) >= 0,
+  );
+  if (blockingOpen) {
+    return {
+      action: "skip",
+      reason: "open-issue-exists",
+      tag: latest.tag_name,
+      issueNumber: blockingOpen.issueNumber,
+      persistEtag: true,
+    };
+  }
+
+  const supersededIssues = selectSupersededOpenIssues(repoRecord, latest.tag_name);
 
   const publishedMs = parseTimestampMs(latest.published_at || latest.created_at);
   const ageMs = Number.isFinite(publishedMs) ? nowMs - publishedMs : Infinity;
@@ -348,6 +394,7 @@ export function evaluateCandidate({
     release: latest,
     parsed,
     fingerprint,
+    supersededIssues,
     persistEtag: true,
   };
 }
@@ -783,6 +830,7 @@ export function renderReviewIssue({
   surfaceDiff,
   prevCommit = null,
   prevAiDeclared = [],
+  supersededIssues = [],
 }) {
   const primary = surface.archives[0] ?? {
     modId: repo,
@@ -835,12 +883,26 @@ export function renderReviewIssue({
     notesLines.push(`- **Build workflow warning:** ${sanitizeInline(buildWorkflowWarn.detail, 300)}`);
   }
 
+  if (supersededIssues.length > 0) {
+    const list = supersededIssues.map((s) => `#${s.issueNumber} (\`${sanitizeInline(s.tag, 64)}\`)`).join(", ");
+    notesLines.push(`- **Supersedes open issue(s):** ${list}`);
+  }
+
   if (prevAiDeclared.length > 0) {
     notesLines.push("", `**Previously declared behaviour (from #${prevApproved.issueNumber} AI review):**`);
     for (const item of prevAiDeclared.slice(0, 30)) {
       notesLines.push(`- ${sanitizeInline(item, 300)}`);
     }
   }
+
+  const authorPing = GITHUB_USERNAME_RE.test(owner) ? `@${owner}` : "the repository owner";
+  notesLines.push(
+    "",
+    AUTHOR_CHECKLIST_MARKER,
+    `- [ ] ${AUTHOR_CHECKLIST_TEXT}`,
+    "",
+    `> **Waiting for author confirmation (\`${LABEL_WAITING_AUTHOR}\`):** ${authorPing} — after testing this release on hardware, reply with \`/ready\` (e.g. \`/ready Goggles 3 01.00.1600\`) to move this issue into the review queue. Maintainers/collaborators may also check the box above.`,
+  );
 
   const body = [
     "### Release",
@@ -1197,6 +1259,7 @@ export async function discoverUpdates({
         fingerprint: decision.fingerprint,
         latestApproved: repoRecord.latestApproved,
         approved: repoRecord.approved,
+        supersededIssues: decision.supersededIssues ?? [],
       });
     }
   }
@@ -1311,6 +1374,103 @@ async function loadPreviousContext({ candidate, cache, platformDir, client, toke
   return { surface, commit, aiDeclared, dirty };
 }
 
+/** Format the comment posted when closing a superseded Mod Review issue. */
+export function formatSupersededComment(newIssueNumber, newTag) {
+  const displayTag = String(newTag ?? "").startsWith("v") ? String(newTag) : `v${String(newTag ?? "")}`;
+  return `Superseded by #${newIssueNumber} (${displayTag}).`;
+}
+
+/**
+ * Close older open Mod Review issues from the same repository after the newer issue is created.
+ * Re-verifies every issue live before commenting and closing; makes zero mutations in dry-run mode.
+ */
+export async function closeSupersededIssues({
+  client,
+  repoSlug,
+  candidate,
+  newIssueNumber,
+  newTag,
+  dryRun = false,
+}) {
+  const closed = [];
+  const skipped = [];
+  const wouldSupersede = [];
+  const list = selectSupersededOpenIssues(
+    { key: candidate.key, openIssues: candidate.supersededIssues ?? [] },
+    newTag,
+  );
+  if (list.length === 0) return { closed, skipped, wouldSupersede };
+
+  const comment = formatSupersededComment(newIssueNumber ?? "NEW", newTag);
+  if (dryRun) {
+    for (const item of list) {
+      wouldSupersede.push({ issueNumber: item.issueNumber, tag: item.tag, comment });
+    }
+    return { closed, skipped, wouldSupersede };
+  }
+
+  for (const item of list) {
+    if (item.issueNumber === newIssueNumber) {
+      skipped.push({ issueNumber: item.issueNumber, reason: "self" });
+      continue;
+    }
+    const liveRes = await client.request("GET", `/repos/${repoSlug}/issues/${item.issueNumber}`);
+    if (liveRes.status !== 200 || !isObject(liveRes.data)) {
+      skipped.push({ issueNumber: item.issueNumber, reason: `fetch-failed-${liveRes.status}` });
+      continue;
+    }
+    const live = liveRes.data;
+    if (live.state !== "open") {
+      skipped.push({ issueNumber: item.issueNumber, reason: "already-closed" });
+      continue;
+    }
+    if (live.pull_request != null) {
+      skipped.push({ issueNumber: item.issueNumber, reason: "is-pr" });
+      continue;
+    }
+    if ((live.type?.name ?? null) !== "Mod Review") {
+      skipped.push({ issueNumber: item.issueNumber, reason: "not-mod-review" });
+      continue;
+    }
+
+    let fieldValues = [];
+    let liveRef = parseIssueReleaseRef(live.body, []);
+    if (!liveRef) {
+      const fvRes = await client.request("GET", `/repos/${repoSlug}/issues/${item.issueNumber}/issue-field-values`);
+      if (fvRes.status === 200 && Array.isArray(fvRes.data)) {
+        fieldValues = fvRes.data.map((f) => ({ issue_field_name: f.issue_field_name, value: f.value }));
+      }
+      liveRef = parseIssueReleaseRef(live.body, fieldValues);
+    }
+    if (!liveRef || liveRef.key !== candidate.key) {
+      skipped.push({ issueNumber: item.issueNumber, reason: "repo-mismatch" });
+      continue;
+    }
+    if (!isStableTag(liveRef.tag) || compareStableTags(liveRef.tag, newTag) >= 0) {
+      skipped.push({ issueNumber: item.issueNumber, reason: "tag-not-older" });
+      continue;
+    }
+
+    const commentRes = await client.request("POST", `/repos/${repoSlug}/issues/${item.issueNumber}/comments`, {
+      body: { body: comment },
+    });
+    if (commentRes.status !== 201) {
+      skipped.push({ issueNumber: item.issueNumber, reason: `comment-failed-${commentRes.status}` });
+      continue;
+    }
+    const patchRes = await client.request("PATCH", `/repos/${repoSlug}/issues/${item.issueNumber}`, {
+      body: { state: "closed", state_reason: "not_planned" },
+    });
+    if (patchRes.status !== 200) {
+      skipped.push({ issueNumber: item.issueNumber, reason: `close-failed-${patchRes.status}` });
+      continue;
+    }
+    closed.push({ issueNumber: item.issueNumber, tag: liveRef.tag, comment });
+  }
+
+  return { closed, skipped, wouldSupersede };
+}
+
 async function createReviewIssueLive({ client, repoSlug, candidate, title, body, checksComment }) {
   let issueRes = await client.request("POST", `/repos/${repoSlug}/issues`, {
     body: { title, body, type: "Mod Review" },
@@ -1330,7 +1490,7 @@ async function createReviewIssueLive({ client, repoSlug, candidate, title, body,
   const number = issueRes.data.number;
 
   // GITHUB_TOKEN-created issues do not trigger `on: issues: [opened]` workflows, so populate
-  // org issue fields, the checks comment, and the review:checks-passed label directly.
+  // org issue fields, the checks comment, and the initial waiting-author label directly.
   const fieldRes = await client.request("POST", `/repos/${repoSlug}/issues/${number}/issue-field-values`, {
     body: {
       issue_field_values: [
@@ -1352,10 +1512,10 @@ async function createReviewIssueLive({ client, repoSlug, candidate, title, body,
   }
 
   const labelRes = await client.request("POST", `/repos/${repoSlug}/issues/${number}/labels`, {
-    body: { labels: ["review:checks-passed"] },
+    body: { labels: [LABEL_WAITING_AUTHOR] },
   });
   if (labelRes.status !== 200 && labelRes.status !== 201) {
-    console.warn(`::warning::could not label #${number} with review:checks-passed: HTTP ${labelRes.status}`);
+    console.warn(`::warning::could not label #${number} with ${LABEL_WAITING_AUTHOR}: HTTP ${labelRes.status}`);
   }
 
   return { number, url: issueRes.data.html_url ?? `https://github.com/${repoSlug}/issues/${number}` };
@@ -1439,6 +1599,10 @@ export async function processCandidates({
       if (prev.dirty) cacheDirty = true;
 
       const surfaceDiff = diffSurfaces(prev.surface, surface);
+      const supersededList = selectSupersededOpenIssues(
+        { key: candidate.key, openIssues: candidate.supersededIssues ?? [] },
+        candidate.tag,
+      );
       const { title, body } = renderReviewIssue({
         owner: candidate.owner,
         repo: candidate.repo,
@@ -1449,6 +1613,7 @@ export async function processCandidates({
         surfaceDiff,
         prevCommit: prev.commit,
         prevAiDeclared: prev.aiDeclared,
+        supersededIssues: supersededList,
       });
       const checksComment = renderChecksComment({
         checksMd: reviewRun.checksMd,
@@ -1460,6 +1625,14 @@ export async function processCandidates({
       });
 
       if (dryRun) {
+        const supersede = await closeSupersededIssues({
+          client,
+          repoSlug,
+          candidate: { ...candidate, supersededIssues: supersededList },
+          newIssueNumber: null,
+          newTag: candidate.tag,
+          dryRun: true,
+        });
         results.push({
           repo: candidate.key,
           tag: candidate.tag,
@@ -1467,6 +1640,8 @@ export async function processCandidates({
           title,
           body,
           checksComment,
+          initialLabels: [LABEL_WAITING_AUTHOR],
+          wouldSupersede: supersede.wouldSupersede,
           elfSummary: surface.elfSummary,
           surfaceDiff,
         });
@@ -1482,6 +1657,18 @@ export async function processCandidates({
         body,
         checksComment,
       });
+      const supersede = await closeSupersededIssues({
+        client,
+        repoSlug,
+        candidate: { ...candidate, supersededIssues: supersededList },
+        newIssueNumber: created.number,
+        newTag: candidate.tag,
+        dryRun: false,
+      });
+      if (cache.issues) {
+        cache.issues.etag = null;
+        cacheDirty = true;
+      }
       if (cache.failedChecks[candidate.key]) {
         delete cache.failedChecks[candidate.key];
         cacheDirty = true;
@@ -1494,6 +1681,9 @@ export async function processCandidates({
         issueNumber: created.number,
         issueUrl: created.url,
         title,
+        initialLabels: [LABEL_WAITING_AUTHOR],
+        supersededClosed: supersede.closed,
+        supersededSkipped: supersede.skipped,
       });
     }
   } finally {
@@ -1501,6 +1691,267 @@ export async function processCandidates({
   }
 
   return { createdCount, results, cacheDirty, stats: { ...client.stats } };
+}
+
+// ---------------------------------------------------------------------------
+// 8. Author readiness confirmation (/ready comment or checklist checkbox)
+// ---------------------------------------------------------------------------
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const CHECKBOX_UNCHECKED_RE = new RegExp(`^- \\[ \\] ${escapeRegExp(AUTHOR_CHECKLIST_TEXT)}\\s*$`, "m");
+const CHECKBOX_CHECKED_RE = new RegExp(`^- \\[[xX]\\] ${escapeRegExp(AUTHOR_CHECKLIST_TEXT)}\\s*$`, "m");
+
+function checklistSlice(body) {
+  if (typeof body !== "string") return "";
+  const idx = body.indexOf(AUTHOR_CHECKLIST_MARKER);
+  if (idx < 0) return "";
+  return body.slice(idx + AUTHOR_CHECKLIST_MARKER.length);
+}
+
+/** Parse a leading `/ready [optional note]` command from a comment body. */
+export function parseReadyCommand(commentBody) {
+  if (typeof commentBody !== "string") return null;
+  const firstLine = commentBody.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")[0];
+  const match = READY_CMD_RE.exec(firstLine);
+  if (!match) return null;
+  return { note: (match[1] ?? "").trim() };
+}
+
+export function isChecklistUnchecked(body) {
+  const after = checklistSlice(body);
+  return after.length > 0 && CHECKBOX_UNCHECKED_RE.test(after);
+}
+
+export function isChecklistChecked(body) {
+  const after = checklistSlice(body);
+  return after.length > 0 && CHECKBOX_CHECKED_RE.test(after);
+}
+
+/** Tick the author readiness checkbox strictly after the mod-watch marker. */
+export function tickAuthorChecklist(body) {
+  if (typeof body !== "string") return body;
+  const idx = body.indexOf(AUTHOR_CHECKLIST_MARKER);
+  if (idx < 0) return body;
+  const head = body.slice(0, idx + AUTHOR_CHECKLIST_MARKER.length);
+  const tail = body.slice(idx + AUTHOR_CHECKLIST_MARKER.length);
+  const updatedTail = tail.replace(CHECKBOX_UNCHECKED_RE, `- [x] ${AUTHOR_CHECKLIST_TEXT}`);
+  return `${head}${updatedTail}`;
+}
+
+/**
+ * Authorize `/ready` or checklist confirmation:
+ * - Rejects bots and invalid usernames.
+ * - Allows the mod repository owner (case-insensitive) or repo admin/maintain collaborators.
+ */
+export async function authorizeReadyActor({ client, repoSlug, actor, repoOwner }) {
+  if (typeof actor !== "string" || actor.endsWith("[bot]") || !GITHUB_USERNAME_RE.test(actor)) {
+    return { allowed: false, role: null, reason: "invalid-or-bot-actor" };
+  }
+  if (typeof repoOwner === "string" && repoOwner.length > 0 && actor.toLowerCase() === repoOwner.toLowerCase()) {
+    return { allowed: true, role: "repo-owner", reason: "matches-mod-owner" };
+  }
+  const permRes = await client.request("GET", `/repos/${repoSlug}/collaborators/${encodeURIComponent(actor)}/permission`);
+  if (permRes.status === 200 && (permRes.data?.permission === "admin" || permRes.data?.permission === "maintain")) {
+    return { allowed: true, role: "maintainer", reason: `permission-${permRes.data.permission}` };
+  }
+  return { allowed: false, role: null, reason: `unauthorized-${permRes.status}` };
+}
+
+async function listIssueComments(client, repoSlug, issueNumber) {
+  const all = [];
+  let nextUrl = `/repos/${repoSlug}/issues/${issueNumber}/comments?per_page=100`;
+  while (nextUrl) {
+    const res = await client.request("GET", nextUrl);
+    if (res.status !== 200 || !Array.isArray(res.data)) break;
+    all.push(...res.data);
+    nextUrl = parseNextLink(res.headers?.get?.("link") ?? null);
+  }
+  return all;
+}
+
+export async function handleReadyEvent({
+  client,
+  repoSlug,
+  eventName,
+  issueNumber,
+  actor,
+  commentId = null,
+  commentBody = "",
+  previousBody = null,
+  dryRun = false,
+}) {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+    return { action: "skip", reason: "invalid-issue-number" };
+  }
+
+  let readyNote = "";
+  if (eventName === "issue_comment") {
+    const parsed = parseReadyCommand(commentBody);
+    if (!parsed) return { action: "skip", reason: "not-ready-command" };
+    readyNote = parsed.note;
+  } else if (eventName !== "issues") {
+    return { action: "skip", reason: "unsupported-event" };
+  }
+
+  const issueRes = await client.request("GET", `/repos/${repoSlug}/issues/${issueNumber}`);
+  if (issueRes.status !== 200 || !isObject(issueRes.data)) {
+    throw new Error(`Failed to read issue #${issueNumber} on ${repoSlug}: HTTP ${issueRes.status}`);
+  }
+  const issue = issueRes.data;
+  if (issue.pull_request != null) return { action: "skip", reason: "is-pr" };
+  if (issue.state !== "open") return { action: "skip", reason: "issue-closed" };
+  if ((issue.type?.name ?? null) !== "Mod Review") return { action: "skip", reason: "not-mod-review" };
+
+  const liveLabels = new Set(
+    (Array.isArray(issue.labels) ? issue.labels : [])
+      .map((l) => (typeof l === "string" ? l : l?.name))
+      .filter((s) => typeof s === "string"),
+  );
+  if (!liveLabels.has(LABEL_WAITING_AUTHOR)) {
+    return { action: "skip", reason: "not-waiting-author" };
+  }
+
+  if (eventName === "issues") {
+    if (!isChecklistChecked(issue.body)) {
+      return { action: "skip", reason: "checklist-not-checked" };
+    }
+    if (typeof previousBody === "string" && !isChecklistUnchecked(previousBody)) {
+      return { action: "skip", reason: "checklist-already-checked" };
+    }
+  }
+
+  let fieldValues = [];
+  let ref = parseIssueReleaseRef(issue.body, []);
+  if (!ref) {
+    const fvRes = await client.request("GET", `/repos/${repoSlug}/issues/${issueNumber}/issue-field-values`);
+    if (fvRes.status === 200 && Array.isArray(fvRes.data)) {
+      fieldValues = fvRes.data.map((f) => ({ issue_field_name: f.issue_field_name, value: f.value }));
+    }
+    ref = parseIssueReleaseRef(issue.body, fieldValues);
+  }
+  if (!ref) {
+    return { action: "skip", reason: "missing-release-ref" };
+  }
+
+  const auth = await authorizeReadyActor({ client, repoSlug, actor, repoOwner: ref.owner });
+  if (!auth.allowed) {
+    if (eventName === "issue_comment" && commentId && !dryRun) {
+      await client.request("POST", `/repos/${repoSlug}/issues/comments/${commentId}/reactions`, {
+        body: { content: "-1" },
+      });
+    }
+    console.warn(`::notice::${String(actor)} may not mark #${issueNumber} ready (requires repo owner ${ref.owner} or maintainer).`);
+    return { action: "denied", reason: auth.reason, issueNumber, actor };
+  }
+
+  const comments = await listIssueComments(client, repoSlug, issueNumber);
+  const latestChecks = [...comments]
+    .reverse()
+    .find(
+      (c) =>
+        isObject(c) &&
+        c.user?.login === "github-actions[bot]" &&
+        typeof c.body === "string" &&
+        c.body.startsWith(CHECKS_COMMENT_MARKER),
+    );
+  const checksPassed = !liveLabels.has(LABEL_CHECKS_FAILED) && Boolean(latestChecks?.body?.includes("**All checks passed**"));
+  const labelsToAdd = checksPassed ? [LABEL_READY, LABEL_CHECKS_PASSED] : [LABEL_READY];
+  const shouldTick = eventName === "issue_comment" && isChecklistUnchecked(issue.body);
+
+  if (dryRun) {
+    return {
+      action: "dry-run-ready",
+      issueNumber,
+      actor,
+      role: auth.role,
+      checksPassed,
+      labelsToAdd,
+      removeLabel: LABEL_WAITING_AUTHOR,
+      tickedChecklist: shouldTick,
+    };
+  }
+
+  if (eventName === "issue_comment" && commentId) {
+    await client.request("POST", `/repos/${repoSlug}/issues/comments/${commentId}/reactions`, {
+      body: { content: "eyes" },
+    });
+  }
+
+  const delRes = await client.request(
+    "DELETE",
+    `/repos/${repoSlug}/issues/${issueNumber}/labels/${encodeURIComponent(LABEL_WAITING_AUTHOR)}`,
+  );
+  if (delRes.status !== 200 && delRes.status !== 204 && delRes.status !== 404) {
+    throw new Error(`Failed to remove ${LABEL_WAITING_AUTHOR} from #${issueNumber}: HTTP ${delRes.status}`);
+  }
+
+  const addRes = await client.request("POST", `/repos/${repoSlug}/issues/${issueNumber}/labels`, {
+    body: { labels: labelsToAdd },
+  });
+  if (addRes.status !== 200 && addRes.status !== 201) {
+    throw new Error(`Failed to add labels ${labelsToAdd.join(", ")} on #${issueNumber}: HTTP ${addRes.status}`);
+  }
+
+  if (shouldTick) {
+    const nextBody = tickAuthorChecklist(issue.body);
+    if (nextBody !== issue.body) {
+      const patchRes = await client.request("PATCH", `/repos/${repoSlug}/issues/${issueNumber}`, {
+        body: { body: nextBody },
+      });
+      if (patchRes.status !== 200) {
+        console.warn(`::warning::could not tick checklist on #${issueNumber}: HTTP ${patchRes.status}`);
+      }
+    }
+  }
+
+  const roleLabel = auth.role === "repo-owner" ? "repo owner" : "maintainer";
+  const noteLine = readyNote ? `\n\nAuthor note: ${sanitizeInline(readyNote, 300)}` : "";
+  const checksLine = checksPassed
+    ? `Automated pre-checks passed (\`${LABEL_CHECKS_PASSED}\`).`
+    : `Run \`/recheck\` to refresh automated pre-checks before reviewing.`;
+  const readyComment = [
+    READY_COMMENT_MARKER,
+    `Marked ready for maintainer review by @${actor} (${roleLabel}).${noteLine}`,
+    "",
+    `${checksLine} A maintainer can now review the diff and comment \`/ai-review\` or \`/attest\`.`,
+  ].join("\n");
+
+  const existingReady = comments.find(
+    (c) =>
+      isObject(c) &&
+      c.user?.login === "github-actions[bot]" &&
+      typeof c.body === "string" &&
+      c.body.startsWith(READY_COMMENT_MARKER),
+  );
+  if (existingReady?.id) {
+    const updRes = await client.request("PATCH", `/repos/${repoSlug}/issues/comments/${existingReady.id}`, {
+      body: { body: readyComment },
+    });
+    if (updRes.status !== 200) {
+      console.warn(`::warning::could not update ready comment on #${issueNumber}: HTTP ${updRes.status}`);
+    }
+  } else {
+    const postRes = await client.request("POST", `/repos/${repoSlug}/issues/${issueNumber}/comments`, {
+      body: { body: readyComment },
+    });
+    if (postRes.status !== 201) {
+      console.warn(`::warning::could not post ready comment on #${issueNumber}: HTTP ${postRes.status}`);
+    }
+  }
+
+  return {
+    action: "ready",
+    issueNumber,
+    actor,
+    role: auth.role,
+    checksPassed,
+    labelsToAdd,
+    removeLabel: LABEL_WAITING_AUTHOR,
+    tickedChecklist: shouldTick,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1644,8 +2095,18 @@ async function main() {
       `- GitHub API: ${result.stats.requests} request(s), ${result.stats.notModified} × \`304\`, remaining: ${result.stats.rateLimitRemaining ?? "n/a"}`,
       "",
       ...result.results.map((r) => {
-        if (r.outcome === "issue-created") return `- ✅ \`${r.repo}@${r.tag}\`: opened #${r.issueNumber} (${r.issueUrl})`;
-        if (r.outcome === "dry-run-ready") return `- 🧪 \`${r.repo}@${r.tag}\`: dry-run ready — **${r.title}** (${r.surfaceDiff.summary})`;
+        if (r.outcome === "issue-created") {
+          const sup = r.supersededClosed?.length
+            ? `; superseded ${r.supersededClosed.map((s) => `#${s.issueNumber}`).join(", ")}`
+            : "";
+          return `- ✅ \`${r.repo}@${r.tag}\`: opened #${r.issueNumber} (\`${LABEL_WAITING_AUTHOR}\`${sup}) (${r.issueUrl})`;
+        }
+        if (r.outcome === "dry-run-ready") {
+          const sup = r.wouldSupersede?.length
+            ? `; would supersede ${r.wouldSupersede.map((s) => `#${s.issueNumber} (${s.tag})`).join(", ")}`
+            : "";
+          return `- 🧪 \`${r.repo}@${r.tag}\`: dry-run ready — **${r.title}** (\`${LABEL_WAITING_AUTHOR}\`${sup}; ${r.surfaceDiff.summary})`;
+        }
         return `- ⚠️ \`${r.repo}@${r.tag}\`: ${r.outcome}${r.reason ? ` — ${r.reason}` : ""}`;
       }),
       "",
@@ -1655,7 +2116,34 @@ async function main() {
     return;
   }
 
-  console.error("Usage: mod-watch.mjs <discover|process> [options]");
+  if (command === "ready") {
+    const eventPath = opts["event-path"] || process.env.GITHUB_EVENT_PATH || "";
+    const event = eventPath && existsSync(eventPath) ? JSON.parse(readFileSync(eventPath, "utf8")) : {};
+    const eventName = opts["event-name"] || process.env.EVENT_NAME || process.env.GITHUB_EVENT_NAME || "";
+    const issueNumber = Number(opts["issue-number"] || process.env.ISSUE_NUMBER || event.issue?.number || 0);
+    const actor = opts.actor || process.env.ACTOR || event.comment?.user?.login || event.sender?.login || "";
+    const rawCommentId = opts["comment-id"] || process.env.COMMENT_ID || event.comment?.id || "";
+    const commentId = /^\d+$/.test(String(rawCommentId)) ? Number(rawCommentId) : null;
+    const commentBody = typeof event.comment?.body === "string" ? event.comment.body : "";
+    const previousBody = typeof event.changes?.body?.from === "string" ? event.changes.body.from : null;
+
+    const client = createGitHubClient({ token, dryRun });
+    const result = await handleReadyEvent({
+      client,
+      repoSlug,
+      eventName,
+      issueNumber,
+      actor,
+      commentId,
+      commentBody,
+      previousBody,
+      dryRun,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  console.error("Usage: mod-watch.mjs <discover|process|ready> [options]");
   process.exit(2);
 }
 

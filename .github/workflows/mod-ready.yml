@@ -1,0 +1,55 @@
+# Handle author readiness confirmation on `Mod Review` issues opened by `mod-watch.yml`.
+#
+# Triggered when the mod repository owner (or a maintainer with admin/maintain permission) replies
+# with `/ready [optional note]` or ticks the hardware-test checkbox in the issue body while the
+# issue carries `review:waiting-author`. Unauthorized actors are rejected with `-1` on `/ready` and
+# no label/body mutations. Never runs `/ai-review`, never signs attestations, and never closes or
+# approves issues — human review and `/attest` remain mandatory.
+name: Mod ready
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [edited]
+permissions: {}
+concurrency:
+  group: mod-ready-${{ github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  ready:
+    if: >-
+      github.event.issue.type.name == 'Mod Review' &&
+      github.event.issue.pull_request == null &&
+      github.event.issue.state == 'open' &&
+      contains(github.event.issue.labels.*.name, 'review:waiting-author') &&
+      ((github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/ready')) ||
+       (github.event_name == 'issues' && contains(github.event.issue.body, '<!-- mod-watch:author-checklist -->')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Verify authorization and transition review:waiting-author
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ACTOR: ${{ github.event.comment.user.login || github.event.sender.login }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: |
+          node .github/scripts/mod-watch.mjs ready \
+            --repo-slug="$GITHUB_REPOSITORY" \
+            --event-name="$EVENT_NAME" \
+            --issue-number="$ISSUE_NUMBER" \
+            --actor="$ACTOR" \
+            --comment-id="$COMMENT_ID" \
+            --event-path="$GITHUB_EVENT_PATH"

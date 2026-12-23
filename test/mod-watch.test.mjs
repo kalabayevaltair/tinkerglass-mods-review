@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  AUTHOR_CHECKLIST_MARKER,
+  AUTHOR_CHECKLIST_TEXT,
+  authorizeReadyActor,
   buildModIndex,
+  closeSupersededIssues,
   compareStableTags,
   createEmptyCache,
   createGitHubClient,
@@ -14,16 +19,28 @@ import {
   discoverUpdates,
   evaluateCandidate,
   extractAiDeclared,
+  formatSupersededComment,
+  handleReadyEvent,
   inspectElfNeeded,
+  isChecklistChecked,
+  isChecklistUnchecked,
   isStableTag,
+  LABEL_CHECKS_FAILED,
+  LABEL_CHECKS_PASSED,
+  LABEL_READY,
+  LABEL_WAITING_AUTHOR,
   parseIssueReleaseRef,
+  parseReadyCommand,
   parseStableTag,
   pickNewestStableRelease,
+  processCandidates,
   releaseFingerprint,
   renderChecksComment,
   renderReviewIssue,
   sanitizeBlock,
   sanitizeInline,
+  selectSupersededOpenIssues,
+  tickAuthorChecklist,
 } from "../.github/scripts/mod-watch.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -286,15 +303,24 @@ test("buildModIndex and evaluateCandidate enforce trust boundary, dedup, settle 
   };
   const relTooNew = { ...relOldEnough, published_at: "2026-12-23T11:57:00Z" };
 
-  // Open issue (even type: null) blocks duplicate
+  // Same-tag open issue (even type: null) blocks duplicate
   assert.equal(
     evaluateCandidate({
       repoRecord: approvedRepos.get("carol/tinkerglass-mod-lookup"),
-      releases: [{ ...relOldEnough, tag_name: "v1.0.2" }],
+      releases: [{ ...relOldEnough, tag_name: "v1.0.1" }],
       nowMs,
     }).reason,
     "open-issue-exists",
   );
+
+  // Newer release past an open type: null issue proceeds WITHOUT scheduling it for auto-close
+  const pastUntyped = evaluateCandidate({
+    repoRecord: approvedRepos.get("carol/tinkerglass-mod-lookup"),
+    releases: [{ ...relOldEnough, tag_name: "v1.0.2" }],
+    nowMs,
+  });
+  assert.equal(pastUntyped.action, "check");
+  assert.deepEqual(pastUntyped.supersededIssues, []);
 
   // Normalized tag match ("1.2.0" vs "v1.2.0") blocks reopening not_planned tag
   assert.equal(
@@ -435,6 +461,7 @@ test("renderReviewIssue and renderChecksComment follow upstream contracts and sa
     surfaceDiff: { changed: false, summary: "No changes", items: [] },
     prevCommit: "c".repeat(40),
     prevAiDeclared: ["preload library @bot"],
+    supersededIssues: [{ issueNumber: 20, tag: "v1.0.0-old" }],
   });
 
   assert.equal(title, "Update: example v1.0.1");
@@ -455,6 +482,12 @@ test("renderReviewIssue and renderChecksComment follow upstream contracts and sa
   assert.equal(section("Goggles firmware tested"), "_No response_");
   assert.match(body, /### What the mod does/);
   assert.match(body, /### Anything reviewers should look at/);
+  assert.ok(body.includes(AUTHOR_CHECKLIST_MARKER));
+  assert.ok(body.includes(`- [ ] ${AUTHOR_CHECKLIST_TEXT}`));
+  assert.ok(body.includes("@alice"));
+  assert.ok(body.includes("`/ready`"));
+  assert.ok(body.includes(LABEL_WAITING_AUTHOR));
+  assert.match(body, /Supersedes open issue\(s\):.*#20/);
   assert.match(body, /@​admin/);
   assert.match(body, /&lt;script>/);
   assert.match(body, /\\### Release/);
@@ -566,30 +599,412 @@ test("discoverUpdates uses ETag/304 caching, preserves ETag on defer, and reject
   await assert.rejects(() => dryClient.request("POST", "/repos/a/b/issues", { body: {} }), /dry-run/);
 });
 
-test("mod-watch.yml workflow follows upstream pinning, permissions, and safety invariants", () => {
-  const watch = readFileSync(join(ROOT, ".github/workflows/mod-watch.yml"), "utf8");
-  const review = readFileSync(join(ROOT, ".github/workflows/mod-review.yml"), "utf8");
+test("superseded open Mod Review issues are selected, closed only after live verification, and skipped on dry-run or check failure", async () => {
+  assert.equal(formatSupersededComment(99, "v2.0.2"), "Superseded by #99 (v2.0.2).");
+  assert.equal(formatSupersededComment(99, "2.0.2"), "Superseded by #99 (v2.0.2).");
 
-  assert.equal(watch.includes("\t"), false, "workflow YAML must not contain tabs");
-  assert.match(watch, /^permissions: \{\}$/m);
-  assert.equal(/id-token:\s*write/.test(watch), false, "watcher must never hold Sigstore id-token: write");
-  assert.equal(/\/attest\b/.test(watch.replace(/#.*$/gm, "")), false, "watcher must never run /attest");
-  assert.equal(/TG_PROXY_ADMIN_KEY/.test(watch), false, "watcher must never touch proxy admin key");
+  const { approvedRepos } = buildModIndex([
+    {
+      number: 16,
+      state: "closed",
+      state_reason: "completed",
+      type: { name: "Mod Review" },
+      body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.0\n",
+    },
+    {
+      number: 34,
+      state: "open",
+      state_reason: null,
+      type: { name: "Mod Review" },
+      body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.1\n",
+    },
+    {
+      number: 35,
+      state: "open",
+      state_reason: null,
+      type: null, // untyped issue must NOT be auto-closed
+      body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.1-note\n",
+    },
+    {
+      number: 36,
+      state: "open",
+      state_reason: null,
+      type: { name: "Mod Review" },
+      body: "### Release\n\nhttps://github.com/bob/tinkerglass-mod-other/releases/tag/v1.0.0\n",
+    },
+  ]);
 
-  const watchRef = /^  TINKERGLASS_REF:\s*([0-9a-f]{40})$/m.exec(watch)?.[1];
-  const reviewRef = /^  TINKERGLASS_REF:\s*([0-9a-f]{40})$/m.exec(review)?.[1];
-  assert.ok(watchRef, "mod-watch.yml must pin TINKERGLASS_REF");
-  assert.equal(watchRef, reviewRef, "TINKERGLASS_REF must match mod-review.yml");
+  const snow = approvedRepos.get("alice/tinkerglass-mod-snow");
+  const nowMs = Date.parse("2026-12-23T12:00:00Z");
+  const evalNew = evaluateCandidate({
+    repoRecord: snow,
+    releases: [
+      { id: 300, tag_name: "v2.0.2", draft: false, prerelease: false, published_at: "2026-12-23T11:00:00Z", assets: [] },
+    ],
+    nowMs,
+  });
+  assert.equal(evalNew.action, "check");
+  assert.deepEqual(evalNew.supersededIssues.map((s) => s.issueNumber), [34]);
 
-  const usesMatches = [...watch.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
-  assert.ok(usesMatches.length >= 6);
-  for (const ref of usesMatches) {
-    assert.match(ref, /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*@[0-9a-f]{40}$/, `unpinned action: ${ref}`);
+  // Open issue >= candidate tag still blocks
+  assert.equal(
+    evaluateCandidate({
+      repoRecord: {
+        ...snow,
+        openIssues: [{ issueNumber: 40, tag: "v2.1.0", typeName: "Mod Review", key: snow.key, state: "open" }],
+      },
+      releases: [
+        { id: 301, tag_name: "v2.0.5", draft: false, prerelease: false, published_at: "2026-12-23T11:00:00Z", assets: [] },
+      ],
+      nowMs,
+    }).reason,
+    "open-issue-exists",
+  );
+
+  // selectSupersededOpenIssues ignores other repos, closed issues, non-Mod Review, and >= tags
+  const filtered = selectSupersededOpenIssues(
+    {
+      key: "alice/tinkerglass-mod-snow",
+      openIssues: [
+        { issueNumber: 34, tag: "v2.0.1", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" },
+        { issueNumber: 36, tag: "v1.0.0", typeName: "Mod Review", key: "bob/tinkerglass-mod-other", state: "open" },
+        { issueNumber: 37, tag: "v2.0.0", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "closed" },
+        { issueNumber: 38, tag: "v2.0.0", typeName: null, key: "alice/tinkerglass-mod-snow", state: "open" },
+        { issueNumber: 39, tag: "v2.0.2", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" },
+      ],
+    },
+    "v2.0.2",
+  );
+  assert.deepEqual(filtered.map((x) => x.issueNumber), [34]);
+
+  // Dry-run makes zero mutations
+  const dryMutations = [];
+  const dryClient = createGitHubClient({
+    fetchImpl: async (url, init) => {
+      if (init.method !== "GET") dryMutations.push({ method: init.method, url });
+      return makeResponse(200, {});
+    },
+    dryRun: true,
+  });
+  const dryRes = await closeSupersededIssues({
+    client: dryClient,
+    repoSlug: "tinkerglass-org/tinkerglass-mods",
+    candidate: { key: "alice/tinkerglass-mod-snow", supersededIssues: filtered },
+    newIssueNumber: null,
+    newTag: "v2.0.2",
+    dryRun: true,
+  });
+  assert.equal(dryMutations.length, 0);
+  assert.deepEqual(dryRes.wouldSupersede, [{ issueNumber: 34, tag: "v2.0.1", comment: "Superseded by #NEW (v2.0.2)." }]);
+
+  // Live mode re-verifies each issue and refuses closed, foreign-repo, non-Mod Review, and self
+  const liveIssues = {
+    34: { number: 34, state: "open", type: { name: "Mod Review" }, body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.1\n" },
+    50: { number: 50, state: "open", type: { name: "Mod Review" }, body: "### Release\n\nhttps://github.com/bob/tinkerglass-mod-other/releases/tag/v1.0.0\n" },
+    51: { number: 51, state: "closed", type: { name: "Mod Review" }, body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.1\n" },
+    52: { number: 52, state: "open", type: null, body: "### Release\n\nhttps://github.com/alice/tinkerglass-mod-snow/releases/tag/v2.0.1\n" },
+  };
+  const mutations = [];
+  const liveClient = createGitHubClient({
+    fetchImpl: async (url, init) => {
+      if (init.method !== "GET") {
+        mutations.push({ method: init.method, url, body: init.body ? JSON.parse(init.body) : null });
+        return makeResponse(init.method === "POST" ? 201 : 200, { ok: true });
+      }
+      const m = /\/issues\/(\d+)$/.exec(url);
+      if (m && liveIssues[m[1]]) return makeResponse(200, liveIssues[m[1]]);
+      return makeResponse(404, {});
+    },
+    token: "tok",
+  });
+  const liveRes = await closeSupersededIssues({
+    client: liveClient,
+    repoSlug: "tinkerglass-org/tinkerglass-mods",
+    candidate: {
+      key: "alice/tinkerglass-mod-snow",
+      supersededIssues: [
+        { issueNumber: 34, tag: "v2.0.1", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" },
+        { issueNumber: 50, tag: "v1.0.0", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" },
+        { issueNumber: 51, tag: "v2.0.1", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" },
+        { issueNumber: 52, tag: "v2.0.1", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" },
+        { issueNumber: 99, tag: "v2.0.1", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" },
+      ],
+    },
+    newIssueNumber: 99,
+    newTag: "v2.0.2",
+    dryRun: false,
+  });
+  assert.deepEqual(liveRes.closed, [{ issueNumber: 34, tag: "v2.0.1", comment: "Superseded by #99 (v2.0.2)." }]);
+  assert.deepEqual(liveRes.skipped, [
+    { issueNumber: 50, reason: "repo-mismatch" },
+    { issueNumber: 51, reason: "already-closed" },
+    { issueNumber: 52, reason: "not-mod-review" },
+    { issueNumber: 99, reason: "self" },
+  ]);
+  assert.equal(mutations.length, 2);
+  assert.match(mutations[0].url, /\/issues\/34\/comments$/);
+  assert.equal(mutations[0].body.body, "Superseded by #99 (v2.0.2).");
+  assert.match(mutations[1].url, /\/issues\/34$/);
+  assert.deepEqual(mutations[1].body, { state: "closed", state_reason: "not_planned" });
+
+  // Failing pre-checks in processCandidates must NOT close older open issues
+  const fakePlatform = mkdtempSync(join(tmpdir(), "tg-fake-cli-"));
+  try {
+    mkdirSync(join(fakePlatform, "bin"), { recursive: true });
+    writeFileSync(
+      join(fakePlatform, "bin", "tg.js"),
+      `#!/usr/bin/env node\nconsole.log(JSON.stringify({ ok: false, checks: [{ id: "provenance", status: "fail", detail: "bad sig" }], archives: [] }));\nprocess.exit(1);\n`,
+    );
+    const failMutations = [];
+    const failClient = createGitHubClient({
+      fetchImpl: async (url, init) => {
+        if (init.method !== "GET") failMutations.push({ method: init.method, url });
+        return makeResponse(200, {});
+      },
+      token: "tok",
+    });
+    const procRes = await processCandidates({
+      client: failClient,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      plan: {
+        candidates: [
+          {
+            key: "alice/tinkerglass-mod-snow",
+            owner: "alice",
+            repo: "tinkerglass-mod-snow",
+            tag: "v2.0.2",
+            publishedAt: "2026-12-23T11:00:00Z",
+            fingerprint: "fp-fail",
+            latestApproved: { issueNumber: 16, tag: "v2.0.0", normalized: "2.0.0" },
+            approved: [{ issueNumber: 16, tag: "v2.0.0", normalized: "2.0.0" }],
+            supersededIssues: [{ issueNumber: 34, tag: "v2.0.1", typeName: "Mod Review", key: "alice/tinkerglass-mod-snow", state: "open" }],
+          },
+        ],
+      },
+      cache: createEmptyCache(),
+      platformDir: fakePlatform,
+      nowMs,
+    });
+    assert.equal(procRes.createdCount, 0);
+    assert.equal(procRes.results[0].outcome, "checks-failed");
+    assert.equal(failMutations.length, 0);
+  } finally {
+    rmSync(fakePlatform, { recursive: true, force: true });
+  }
+});
+
+test("parseReadyCommand, checklist helpers, authorizeReadyActor, and handleReadyEvent enforce strict authorization", async () => {
+  assert.deepEqual(parseReadyCommand("/ready"), { note: "" });
+  assert.deepEqual(parseReadyCommand("/ready Goggles 3 01.00.1600\nmore text"), { note: "Goggles 3 01.00.1600" });
+  assert.equal(parseReadyCommand("/readyfoo"), null);
+  assert.equal(parseReadyCommand("Please mark /ready"), null);
+
+  const uncheckedBody = [
+    "### Release",
+    "",
+    "https://github.com/Alice/tinkerglass-mod-snow/releases/tag/v2.0.2",
+    "",
+    "### Anything reviewers should look at",
+    "",
+    AUTHOR_CHECKLIST_MARKER,
+    `- [ ] ${AUTHOR_CHECKLIST_TEXT}`,
+  ].join("\n");
+  assert.equal(isChecklistUnchecked(uncheckedBody), true);
+  assert.equal(isChecklistChecked(uncheckedBody), false);
+  const checkedBody = tickAuthorChecklist(uncheckedBody);
+  assert.equal(isChecklistUnchecked(checkedBody), false);
+  assert.equal(isChecklistChecked(checkedBody), true);
+
+  const makeMockClient = ({ body = uncheckedBody, labels = [LABEL_WAITING_AUTHOR], checksOk = true, perm = "none" } = {}) => {
+    const calls = [];
+    const client = createGitHubClient({
+      fetchImpl: async (url, init) => {
+        const parsedBody = init.body ? JSON.parse(init.body) : null;
+        calls.push({ method: init.method, url, body: parsedBody });
+        if (init.method === "GET" && /\/issues\/42$/.test(url)) {
+          return makeResponse(200, {
+            number: 42,
+            state: "open",
+            type: { name: "Mod Review" },
+            body,
+            labels: labels.map((name) => ({ name })),
+          });
+        }
+        if (init.method === "GET" && /\/issues\/42\/comments/.test(url)) {
+          return makeResponse(
+            200,
+            checksOk
+              ? [{ id: 1, user: { login: "github-actions[bot]" }, body: "<!-- mod-review:checks -->\n**All checks passed**" }]
+              : [],
+          );
+        }
+        if (init.method === "GET" && /\/collaborators\/[^/]+\/permission$/.test(url)) {
+          return makeResponse(200, { permission: perm });
+        }
+        return makeResponse(init.method === "POST" ? 201 : 200, { ok: true });
+      },
+      token: "tok",
+    });
+    return { client, calls };
+  };
+
+  // Unauthorized outsider on /ready -> -1 reaction, zero label/body mutations
+  {
+    const { client, calls } = makeMockClient({ perm: "read" });
+    const res = await handleReadyEvent({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      eventName: "issue_comment",
+      issueNumber: 42,
+      actor: "mallory",
+      commentId: 777,
+      commentBody: "/ready",
+    });
+    assert.equal(res.action, "denied");
+    const writes = calls.filter((c) => c.method !== "GET");
+    assert.equal(writes.length, 1);
+    assert.match(writes[0].url, /\/comments\/777\/reactions$/);
+    assert.deepEqual(writes[0].body, { content: "-1" });
   }
 
-  // Ensure no ${{ inputs.* }} or ${{ github.event.* }} inside shell run blocks
-  const runBlocks = [...watch.matchAll(/run:\s*\|\n((?:[ \t]+.*\n?)+)/g)].map((m) => m[1]);
-  for (const block of runBlocks) {
-    assert.equal(/\$\{\{\s*(inputs|github\.event)\./.test(block), false, `unsafe interpolation in run block:\n${block}`);
+  // Bot and write/triage collaborators denied
+  {
+    const { client } = makeMockClient({ perm: "write" });
+    assert.equal((await authorizeReadyActor({ client, repoSlug: "o/r", actor: "dependabot[bot]", repoOwner: "Alice" })).allowed, false);
+    assert.equal((await authorizeReadyActor({ client, repoSlug: "o/r", actor: "helper", repoOwner: "Alice" })).allowed, false);
+  }
+
+  // Unauthorized checkbox edit -> zero mutations
+  {
+    const { client, calls } = makeMockClient({ body: checkedBody, perm: "none" });
+    const res = await handleReadyEvent({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      eventName: "issues",
+      issueNumber: 42,
+      actor: "mallory",
+      previousBody: uncheckedBody,
+    });
+    assert.equal(res.action, "denied");
+    assert.equal(calls.filter((c) => c.method !== "GET").length, 0);
+  }
+
+  // Repo owner (case-insensitive) via /ready -> eyes, remove waiting, add ready + checks-passed, tick [x], comment
+  {
+    const { client, calls } = makeMockClient({ perm: "none" });
+    const res = await handleReadyEvent({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      eventName: "issue_comment",
+      issueNumber: 42,
+      actor: "alice",
+      commentId: 888,
+      commentBody: "/ready Goggles 3 01.00.1600",
+    });
+    assert.equal(res.action, "ready");
+    assert.equal(res.role, "repo-owner");
+    assert.deepEqual(res.labelsToAdd, [LABEL_READY, LABEL_CHECKS_PASSED]);
+    assert.equal(res.tickedChecklist, true);
+    assert.ok(calls.some((c) => c.method === "POST" && /\/comments\/888\/reactions$/.test(c.url) && c.body.content === "eyes"));
+    assert.ok(calls.some((c) => c.method === "DELETE" && c.url.endsWith(`/${encodeURIComponent(LABEL_WAITING_AUTHOR)}`)));
+    assert.ok(calls.some((c) => c.method === "POST" && /\/issues\/42\/labels$/.test(c.url) && c.body.labels.includes(LABEL_READY)));
+    assert.ok(calls.some((c) => c.method === "PATCH" && /\/issues\/42$/.test(c.url) && isChecklistChecked(c.body.body)));
+    assert.ok(calls.some((c) => c.method === "POST" && /\/issues\/42\/comments$/.test(c.url) && c.body.body.startsWith("<!-- mod-watch:ready -->")));
+  }
+
+  // Maintainer via checkbox edit transition [ ] -> [x]
+  {
+    const { client, calls } = makeMockClient({ body: checkedBody, perm: "maintain" });
+    const res = await handleReadyEvent({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      eventName: "issues",
+      issueNumber: 42,
+      actor: "zuim",
+      previousBody: uncheckedBody,
+    });
+    assert.equal(res.action, "ready");
+    assert.equal(res.role, "maintainer");
+    assert.equal(res.tickedChecklist, false);
+    assert.ok(calls.some((c) => c.method === "POST" && /\/issues\/42\/labels$/.test(c.url)));
+  }
+
+  // Issue with review:checks-failed gets review:ready ONLY (not review:checks-passed)
+  {
+    const { client } = makeMockClient({ labels: [LABEL_WAITING_AUTHOR, LABEL_CHECKS_FAILED], checksOk: true, perm: "admin" });
+    const res = await handleReadyEvent({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      eventName: "issue_comment",
+      issueNumber: 42,
+      actor: "stv0g",
+      commentId: 900,
+      commentBody: "/ready",
+    });
+    assert.equal(res.action, "ready");
+    assert.deepEqual(res.labelsToAdd, [LABEL_READY]);
+  }
+
+  // Issue without review:waiting-author and edit of already-checked box are no-ops
+  {
+    const { client, calls } = makeMockClient({ labels: [LABEL_READY] });
+    const res = await handleReadyEvent({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      eventName: "issue_comment",
+      issueNumber: 42,
+      actor: "alice",
+      commentId: 901,
+      commentBody: "/ready",
+    });
+    assert.equal(res.reason, "not-waiting-author");
+    assert.equal(calls.filter((c) => c.method !== "GET").length, 0);
+  }
+  {
+    const { client, calls } = makeMockClient({ body: checkedBody, perm: "maintain" });
+    const res = await handleReadyEvent({
+      client,
+      repoSlug: "tinkerglass-org/tinkerglass-mods",
+      eventName: "issues",
+      issueNumber: 42,
+      actor: "zuim",
+      previousBody: checkedBody,
+    });
+    assert.equal(res.reason, "checklist-already-checked");
+    assert.equal(calls.filter((c) => c.method !== "GET").length, 0);
+  }
+});
+
+test("mod-watch.yml and mod-ready.yml follow upstream pinning, permissions, and safety invariants", () => {
+  const review = readFileSync(join(ROOT, ".github/workflows/mod-review.yml"), "utf8");
+  const reviewRef = /^  TINKERGLASS_REF:\s*([0-9a-f]{40})$/m.exec(review)?.[1];
+
+  for (const [name, minActions, requireRef] of [
+    ["mod-watch.yml", 6, true],
+    ["mod-ready.yml", 2, false],
+  ]) {
+    const content = readFileSync(join(ROOT, ".github/workflows", name), "utf8");
+    assert.equal(content.includes("\t"), false, `${name} must not contain tabs`);
+    assert.match(content, /^permissions: \{\}$/m, `${name} must declare permissions: {}`);
+    assert.equal(/id-token:\s*write/.test(content), false, `${name} must never hold Sigstore id-token: write`);
+    assert.equal(/\/attest\b/.test(content.replace(/#.*$/gm, "")), false, `${name} must never run /attest`);
+    assert.equal(/TG_PROXY_ADMIN_KEY/.test(content), false, `${name} must never touch proxy admin key`);
+
+    if (requireRef) {
+      const watchRef = /^  TINKERGLASS_REF:\s*([0-9a-f]{40})$/m.exec(content)?.[1];
+      assert.ok(watchRef, `${name} must pin TINKERGLASS_REF`);
+      assert.equal(watchRef, reviewRef, `${name} TINKERGLASS_REF must match mod-review.yml`);
+    }
+
+    const usesMatches = [...content.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
+    assert.ok(usesMatches.length >= minActions, `${name} expected at least ${minActions} actions`);
+    for (const ref of usesMatches) {
+      assert.match(ref, /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*@[0-9a-f]{40}$/, `${name} unpinned action: ${ref}`);
+    }
+
+    const runBlocks = [...content.matchAll(/run:\s*\|\n((?:[ \t]+.*\n?)+)/g)].map((m) => m[1]);
+    for (const block of runBlocks) {
+      assert.equal(/\$\{\{\s*(inputs|github\.event)\./.test(block), false, `${name} unsafe interpolation in run block:\n${block}`);
+    }
   }
 });

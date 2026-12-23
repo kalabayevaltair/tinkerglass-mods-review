@@ -4,14 +4,18 @@
 # (ETag / If-None-Match) cached between runs. Only repositories with a prior `Mod Review` issue
 # closed as `completed` are polled (tinkerglass-org repos are excluded).
 #
-# When a newer stable release has no open or prior review issue for that version, the workflow
-# runs `tg mod review` (topic, release, archives, size, contents, Sigstore provenance), checks
-# AArch64 ELF DT_NEEDED / DT_TEXTREL, diffs SDK and declared surface against the previous approved
-# release, and opens a `Mod Review` issue with the pre-checks comment and `review:checks-passed`.
+# When a newer stable release has no open issue >= that tag and no prior review issue for that version,
+# the workflow runs `tg mod review` (topic, release, archives, size, contents, Sigstore provenance),
+# checks AArch64 ELF DT_NEEDED / DT_TEXTREL, diffs SDK and declared surface against the previous
+# approved release, and opens a `Mod Review` issue labelled `review:waiting-author` with a hardware-
+# test checklist and `/ready` confirmation prompt (handled by `mod-ready.yml`). Any strictly older
+# open `Mod Review` issues for the same repo are commented ("Superseded by #<new> (v<ver>).") and
+# closed as `not_planned` only after the new issue is created.
 #
 # Because issues created with GITHUB_TOKEN do not trigger `on: issues: [opened]`, the script sets
-# the org issue fields, checks comment, and label directly. It never runs `/ai-review`, never signs
-# attestations, and never approves or closes issues: human review and `/attest` stay mandatory.
+# the org issue fields, checks comment, and `review:waiting-author` label directly. It never runs
+# `/ai-review`, never signs attestations, and never approves or closes issues as completed: human
+# review and `/attest` stay mandatory.
 name: Mod watch
 on:
   schedule:
